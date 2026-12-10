@@ -51,6 +51,37 @@ TPF | .tpf | A container for platform-specific texture data
 ## FLVER
 Because FLVER's format changed significantly between DeS and DS1, two classes are provided: FLVER0, which handles all FLVERs with versions lower than 0x10000, and FLVER2, which handles versions 0x10000 and above. The IFlver interface can used to simplify operating on both types. Common classes are found in the static class FLVER.
 
+## Bloodborne FXR2 research notes
+
+Bloodborne effects in the tested archives have FXR header version `2`. These
+observations describe that version's binary layout and tested game behavior.
+
+- Header offsets `0x08`, `0x10`, `0x14`, and `0x18` hold the root node
+  pointer (uint64), relocation table offset, relocation count, and node count
+  (uint32). The relocation entries are uint64 offsets of pointer slots. A
+  separate uint64 node-offset table follows the relocations. These relationships
+  held in a structural check of 1,261 effects.
+- In the inspected root nodes of type `133`, the internal effect ID is a uint32
+  at node offset `+0x08`. Call nodes of type `37` and `38` have a call ID
+  at `+0x08` and a parameter container pointer at `+0x10`. Parameter nodes
+  of type `1` and `7` store an int32 and float32, respectively, at `+0x08`.
+- For the M25 torch effect `925073`, changing zero-based fields `5` and `6`
+  of root effect call `2117` from `25, 90` to `250, 900` increased visible
+  draw distance in-game. The field values are at file offsets `0x5E10` and
+  `0x5E20` in that asset. The test changed both fields together, so individual
+  roles and units remain undetermined.
+- In the tested point-light action `24`, fields `0` and `1` are type-`19`
+  curves. Their value pointer is at node offset `+0x10` and their key count at
+  `+0x18`. Each tested value consists of four consecutive float32s.
+  Halving the first three components in both curves dimmed M29d candles
+  `929091` and `929096` in-game. Halving the fourth component alone did
+  not produce the same result in the candle trial.
+- The M24 test cloned common effect `924095` under internal ID `924195` and
+  halved the first three components of both light curves. On model
+  `m24_00_00_00_009796`, dummy reference `1701` and resident-effect row
+  `24015` successfully resolved the dimmed clone in-game. The original
+  `701 → 924095` binding was preserved.
+
 <a name="msb"></a>
 ## MSB
 Each game's MSB is supported in a different class: MSB1 for DS1, MSB2 for DS2 (SotFS only), MSB3 for DS3, and MSBS for Sekiro. MSBD and MSBN provide extremely basic support for DeS and Ninja Blade respectively, but cannot be written. Common features are exposed in the currently very limited IMsb interface.
