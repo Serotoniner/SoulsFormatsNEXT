@@ -6,20 +6,26 @@ using System.Numerics;
 namespace SoulsFormats
 {
     /// <summary>
-    /// Reads Bloodborne FXR version 2 calls and their ordered parameters.
+    /// Bloodborne's FXR version 2 effect format.
     /// </summary>
-    public sealed class FXR2 : SoulsFile<FXR2>
+    public sealed partial class FXR2 : SoulsFile<FXR2>
     {
         private const int HeaderSize = 0x28;
-        private const uint EffectRootNode = 133;
+        private Layout layout;
+        private readonly List<Vector4CurveParameter> curves = new List<Vector4CurveParameter>();
 
         /// <summary>
-        /// The effect ID stored in a recognized root node, when present.
+        /// The effect ID in the root record, when the root record type is recognized.
         /// </summary>
-        public uint? EffectId { get; private set; }
+        public uint? EffectId { get; set; }
 
         /// <summary>
-        /// Calls in node table order. A call ID can occur more than once.
+        /// The type of the root record.
+        /// </summary>
+        public uint RootType { get; private set; }
+
+        /// <summary>
+        /// Effect and action calls in node table order, including calls that share an ID.
         /// </summary>
         public IReadOnlyList<Call> Calls { get; private set; } = Array.Empty<Call>();
 
@@ -47,129 +53,189 @@ namespace SoulsFormats
             if (br.Length < HeaderSize || !Is(br))
                 throw new InvalidDataException("Expected a little-endian FXR version 2 header.");
 
-            // The first table lists pointer slots, while the following table lists node locations.
+            // The relocation table lists pointer slots. A second table lists the nodes.
             br.Position = 8;
             long rootOffset = br.ReadInt64();
             long tableOffset = br.ReadUInt32();
             int relocationCount = br.ReadInt32();
             int nodeCount = br.ReadInt32();
+            uint auxiliaryType = br.ReadUInt32();
+            long auxiliaryOffset = br.ReadInt64();
             if (relocationCount < 0 || nodeCount <= 0)
                 throw new InvalidDataException("Invalid FXR2 table counts.");
             CheckRange(tableOffset, ((long)relocationCount + nodeCount) * 8, HeaderSize, br.Length);
 
-            br.Position = tableOffset;
-            var relocations = new HashSet<long>();
-            for (int i = 0; i < relocationCount; i++)
-            {
-                long slot = br.ReadInt64();
-                CheckRange(slot, 8, 0, tableOffset);
-                CheckRange(br.GetInt64(slot), 1, 1, tableOffset);
-                if (!relocations.Add(slot))
-                    throw new InvalidDataException("Duplicate FXR2 relocation slot.");
-            }
-
-            var nodeTypes = new Dictionary<long, uint>();
-            var callOffsets = new List<long>();
-            for (int i = 0; i < nodeCount; i++)
-            {
-                long offset = br.ReadInt64();
-                CheckRange(offset, 4, HeaderSize, tableOffset);
-                uint type = br.GetUInt32(offset);
-                if (!nodeTypes.TryAdd(offset, type))
-                    throw new InvalidDataException("Duplicate FXR2 node offset.");
-                if (type == (uint)CallKind.Effect || type == (uint)CallKind.Action)
-                    callOffsets.Add(offset);
-            }
-
-            // Root IDs are identified for the observed effect root node type.
-            if (!nodeTypes.TryGetValue(rootOffset, out uint rootType))
+            layout = new Layout(br, tableOffset, rootOffset, auxiliaryType, auxiliaryOffset, relocationCount, nodeCount);
+            if (!layout.NodeTypes.TryGetValue(rootOffset, out uint rootType))
                 throw new InvalidDataException("The FXR2 root is absent from the node table.");
-            if (rootType == EffectRootNode)
+            RootType = rootType;
+
+            // Both observed constructor types store the effect ID at the same position.
+            if (rootType == 133 || rootType == 134)
             {
-                CheckRange(rootOffset, 12, HeaderSize, tableOffset);
+                layout.CheckDataRange(rootOffset, 12);
                 EffectId = br.GetUInt32(rootOffset + 8);
+                layout.SetValue(rootOffset + 8, 4, bw => bw.WriteUInt32(EffectId.Value));
             }
 
-            var calls = new List<Call>(callOffsets.Count);
-            foreach (long offset in callOffsets)
-                calls.Add(ReadCall(br, offset, (CallKind)nodeTypes[offset], tableOffset, relocations, nodeTypes));
+            // Resolve shared parameter nodes to the same object across calls.
+            var parametersByOffset = new Dictionary<long, Parameter>();
+            var calls = new List<Call>();
+            foreach (long offset in layout.NodeOffsets)
+            {
+                uint type = layout.NodeTypes[offset];
+                if (type == (uint)CallKind.Effect || type == (uint)CallKind.Action)
+                    calls.Add(ReadCall(br, offset, (CallKind)type, parametersByOffset));
+            }
             Calls = calls.AsReadOnly();
+            layout.ReadOpaqueData(br);
         }
 
-        // A call's first container count covers all parameter pointers, including the suffix.
-        private static Call ReadCall(BinaryReaderEx br, long offset, CallKind kind, long tableOffset,
-            HashSet<long> relocations, Dictionary<long, uint> nodeTypes)
+        /// <summary>
+        /// Checks that edits can be represented by the loaded FXR2 records.
+        /// </summary>
+        public override bool Validate(out Exception ex)
         {
-            CheckRange(offset, 0x20, HeaderSize, tableOffset);
-            ulong id = br.GetUInt64(offset + 8);
-            long container = br.GetInt64(offset + 0x10);
-            if (container == 0)
-                return new Call(kind, id, offset, 0, Array.Empty<Parameter>());
+            if (layout == null)
+            {
+                ex = new InvalidOperationException("Read an FXR2 file before writing it.");
+                return false;
+            }
 
-            CheckRange(container, 0x10, HeaderSize, tableOffset);
+            if (EffectId.HasValue != (RootType == 133 || RootType == 134))
+            {
+                ex = new InvalidOperationException("The effect ID must match the FXR2 root record type.");
+                return false;
+            }
+
+            foreach (Vector4CurveParameter curve in curves)
+            {
+                if (!curve.HasValidKeyCount)
+                {
+                    ex = new InvalidOperationException("FXR2 curves need matching time and value counts. "
+                        + "Only existing, unshared arrays can be resized, and they must retain at least one key.");
+                    return false;
+                }
+            }
+
+            ex = null;
+            return true;
+        }
+
+        protected override void Write(BinaryWriterEx bw)
+        {
+            bw.BigEndian = false;
+            layout.Write(bw);
+        }
+
+        // Both container counts are retained. The first covers every parameter pointer.
+        private Call ReadCall(BinaryReaderEx br, long offset, CallKind kind, Dictionary<long, Parameter> parametersByOffset)
+        {
+            layout.CheckDataRange(offset, 0x20);
+            long container = br.GetInt64(offset + 0x10);
+            var call = new Call(kind, br.GetUInt64(offset + 8));
+            layout.SetValue(offset + 8, 8, bw => bw.WriteUInt64(call.Id));
+            if (container == 0)
+                return call;
+
+            layout.CheckDataRange(container, 0x10);
             long parameterTable = br.GetInt64(container);
             int count = br.GetInt32(container + 8);
             int secondaryCount = br.GetInt32(container + 0xC);
             if (secondaryCount < 0 || secondaryCount > count)
                 throw new InvalidDataException("Invalid FXR2 parameter counts.");
             if (count == 0)
-                return new Call(kind, id, offset, secondaryCount, Array.Empty<Parameter>());
+                return call;
 
-            CheckRange(parameterTable, (long)count * 8, HeaderSize, tableOffset);
+            layout.CheckDataRange(parameterTable, (long)count * 8);
             var parameters = new Parameter[count];
             for (int i = 0; i < count; i++)
             {
                 long slot = parameterTable + (long)i * 8;
-                if (!relocations.Contains(slot))
+                if (!layout.TryGetPointer(slot, out long node))
                     throw new InvalidDataException("An FXR2 parameter pointer is missing from the relocation table.");
-
-                long node = br.GetInt64(slot);
-                if (!nodeTypes.TryGetValue(node, out uint type))
+                if (!layout.NodeTypes.TryGetValue(node, out uint type))
                     throw new InvalidDataException("An FXR2 parameter points outside the node table.");
-
-                ParameterRole role = IdentifyParameter(kind, id, i, type);
-                parameters[i] = ReadParameter(br, node, type, role, tableOffset);
+                if (!parametersByOffset.TryGetValue(node, out Parameter parameter))
+                {
+                    parameter = ReadParameter(br, node, type);
+                    parametersByOffset.Add(node, parameter);
+                }
+                parameters[i] = parameter;
             }
 
-            return new Call(kind, id, offset, secondaryCount, Array.AsReadOnly(parameters));
+            call.SecondaryParameterCount = secondaryCount;
+            call.Parameters = Array.AsReadOnly(parameters);
+            return call;
         }
 
-        // FXR2 has its own node tags even when the value forms also occur in FXR1 or FXR3.
-        private static Parameter ReadParameter(BinaryReaderEx br, long node, uint type, ParameterRole role, long tableOffset)
+        // FXR2 scalar and curve nodes have version-specific tags and layouts.
+        private Parameter ReadParameter(BinaryReaderEx br, long node, uint type)
         {
             switch (type)
             {
                 case 1:
-                    CheckRange(node, 12, HeaderSize, tableOffset);
-                    return new Parameter(type, node, role, node + 8, int32Value: br.GetInt32(node + 8));
+                    layout.CheckDataRange(node, 12);
+                    var integer = new Int32Parameter(br.GetInt32(node + 8));
+                    layout.SetValue(node + 8, 4, bw => bw.WriteInt32(integer.Value));
+                    return integer;
                 case 7:
-                    CheckRange(node, 12, HeaderSize, tableOffset);
-                    return new Parameter(type, node, role, node + 8, float32Value: br.GetSingle(node + 8));
+                    layout.CheckDataRange(node, 12);
+                    var scalar = new Float32Parameter(br.GetSingle(node + 8));
+                    layout.SetValue(node + 8, 4, bw => bw.WriteSingle(scalar.Value));
+                    return scalar;
                 case 19:
-                    CheckRange(node, 0x1C, HeaderSize, tableOffset);
-                    long valuesOffset = br.GetInt64(node + 0x10);
-                    int keyCount = br.GetInt32(node + 0x18);
-                    if (keyCount == 0)
-                        return new Parameter(type, node, role);
-                    CheckRange(valuesOffset, (long)keyCount * 16, HeaderSize, tableOffset);
-                    var values = new Vector4[keyCount];
-                    br.Position = valuesOffset;
-                    for (int i = 0; i < keyCount; i++)
-                        values[i] = br.ReadVector4();
-                    return new Parameter(type, node, role, valuesOffset, vector4Values: Array.AsReadOnly(values));
+                    return ReadCurve(br, node);
                 default:
-                    return new Parameter(type, node, role);
+                    return new Parameter(type);
             }
         }
 
-        // Interpret only the tested call, index, and node type combinations.
-        private static ParameterRole IdentifyParameter(CallKind kind, ulong id, int index, uint type)
+        // Type 19 stores separate arrays for key times and four-component values.
+        private Vector4CurveParameter ReadCurve(BinaryReaderEx br, long node)
         {
-            if (kind == CallKind.Effect && id == 2117 && type == 1 && (index == 5 || index == 6))
-                return ParameterRole.DrawDistance;
-            if (kind == CallKind.Action && id == 24 && type == 19 && (index == 0 || index == 1))
-                return ParameterRole.LightColorCurve;
-            return ParameterRole.Unknown;
+            layout.CheckDataRange(node, 0x20);
+            long count = br.GetInt64(node + 0x18);
+            if (count < 0 || count > int.MaxValue)
+                throw new InvalidDataException("Invalid FXR2 curve key count.");
+
+            var times = new List<float>();
+            var values = new List<Vector4>();
+            bool canResize = false;
+            if (count != 0)
+            {
+                if (!layout.TryGetPointer(node + 8, out long timesOffset)
+                    || !layout.TryGetPointer(node + 0x10, out long valuesOffset))
+                    throw new InvalidDataException("An FXR2 curve array is missing from the relocation table.");
+
+                int keyCount = (int)count;
+                times = layout.ReadArray(timesOffset, 4, keyCount,
+                    () => new List<float>(br.GetSingles(timesOffset, keyCount)),
+                    (bw, data) => bw.WriteSingles(data));
+                values = layout.ReadArray(valuesOffset, 16, keyCount, ReadVectors, WriteVectors);
+                canResize = layout.IsUnshared(timesOffset) && layout.IsUnshared(valuesOffset);
+
+                List<Vector4> ReadVectors()
+                {
+                    var result = new List<Vector4>(keyCount);
+                    br.StepIn(valuesOffset);
+                    for (int i = 0; i < keyCount; i++)
+                        result.Add(br.ReadVector4());
+                    br.StepOut();
+                    return result;
+                }
+
+                static void WriteVectors(BinaryWriterEx bw, List<Vector4> data)
+                {
+                    foreach (Vector4 value in data)
+                        bw.WriteVector4(value);
+                }
+            }
+
+            var curve = new Vector4CurveParameter(times, values, canResize);
+            layout.SetValue(node + 0x18, 8, bw => bw.WriteInt64(curve.Values.Count));
+            curves.Add(curve);
+            return curve;
         }
 
         private static void CheckRange(long offset, long size, long minimum, long end)
@@ -179,7 +245,7 @@ namespace SoulsFormats
         }
 
         /// <summary>
-        /// FXR2 node tags used for calls.
+        /// FXR2 node tags used for effect and action calls.
         /// </summary>
         public enum CallKind : uint
         {
@@ -191,14 +257,14 @@ namespace SoulsFormats
         }
 
         /// <summary>
-        /// Observed behavior of identified parameters.
+        /// Observed behavior of identified call parameters.
         /// </summary>
         public enum ParameterRole
         {
             /// <summary>A parameter whose role has not been determined.</summary>
             Unknown,
 
-            /// <summary>A parameter associated with visible draw distance. The individual role and units are unresolved.</summary>
+            /// <summary>A parameter associated with visible draw distance. Its individual role and units are unresolved.</summary>
             DrawDistance,
 
             /// <summary>A color curve whose RGB components affect emitted brightness.</summary>
@@ -210,68 +276,103 @@ namespace SoulsFormats
         /// </summary>
         public sealed class Call
         {
-            /// <summary>The node tag identifying the kind of call.</summary>
+            /// <summary>The kind of call.</summary>
             public CallKind Kind { get; }
 
             /// <summary>The call ID within the format.</summary>
-            public ulong Id { get; }
+            public ulong Id { get; set; }
 
-            /// <summary>Byte offset of the call node in the uncompressed FXR.</summary>
-            public long NodeOffset { get; }
-
-            /// <summary>The container's secondary count, whose meaning is unresolved.</summary>
-            public int SecondaryParameterCount { get; }
+            /// <summary>The parameter container's secondary count, whose meaning is unresolved.</summary>
+            public int SecondaryParameterCount { get; internal set; }
 
             /// <summary>The parameters in their original order, indexed from zero.</summary>
-            public IReadOnlyList<Parameter> Parameters { get; }
+            public IReadOnlyList<Parameter> Parameters { get; internal set; } = Array.Empty<Parameter>();
 
-            internal Call(CallKind kind, ulong id, long nodeOffset, int secondaryParameterCount,
-                IReadOnlyList<Parameter> parameters)
+            internal Call(CallKind kind, ulong id)
             {
                 Kind = kind;
                 Id = id;
-                NodeOffset = nodeOffset;
-                SecondaryParameterCount = secondaryParameterCount;
-                Parameters = parameters;
+            }
+
+            /// <summary>
+            /// Gets the observed role of the parameter at the specified index for this call.
+            /// </summary>
+            public ParameterRole GetParameterRole(int index)
+            {
+                uint type = Parameters[index].NodeType;
+                if (Kind == CallKind.Effect && Id == 2117 && type == 1 && (index == 5 || index == 6))
+                    return ParameterRole.DrawDistance;
+                if (Kind == CallKind.Action && Id == 24 && type == 19 && (index == 0 || index == 1))
+                    return ParameterRole.LightColorCurve;
+                return ParameterRole.Unknown;
             }
         }
 
         /// <summary>
-        /// One entry in a call's parameter list. Unsupported types retain their tag and node offset.
+        /// A parameter referenced by one or more calls. Unknown parameter types retain their binary records.
         /// </summary>
-        public sealed class Parameter
+        public class Parameter
         {
             /// <summary>FXR2 node tag of the parameter.</summary>
             public uint NodeType { get; }
 
-            /// <summary>Byte offset of the parameter node in the uncompressed FXR.</summary>
-            public long NodeOffset { get; }
-
-            /// <summary>Byte offset of the scalar or vector data, when decoded.</summary>
-            public long? ValueOffset { get; }
-
-            /// <summary>The observed role, when identified for this call and index.</summary>
-            public ParameterRole Role { get; }
-
-            /// <summary>Type-1 integer value, when present.</summary>
-            public int? Int32Value { get; }
-
-            /// <summary>Type-7 floating-point value, when present.</summary>
-            public float? Float32Value { get; }
-
-            /// <summary>Type-19 vector key values in stored order.</summary>
-            public IReadOnlyList<Vector4> Vector4Values { get; }
-
-            internal Parameter(uint nodeType, long nodeOffset, ParameterRole role, long? valueOffset = null,
-                int? int32Value = null, float? float32Value = null, IReadOnlyList<Vector4> vector4Values = null)
+            internal Parameter(uint type)
             {
-                NodeType = nodeType;
-                NodeOffset = nodeOffset;
-                Role = role;
-                ValueOffset = valueOffset;
-                Int32Value = int32Value;
-                Float32Value = float32Value;
-                Vector4Values = vector4Values ?? Array.Empty<Vector4>();
+                NodeType = type;
+            }
+        }
+
+        /// <summary>
+        /// A type-1 integer parameter.
+        /// </summary>
+        public sealed class Int32Parameter : Parameter
+        {
+            /// <summary>The stored value.</summary>
+            public int Value { get; set; }
+
+            internal Int32Parameter(int value) : base(1)
+            {
+                Value = value;
+            }
+        }
+
+        /// <summary>
+        /// A type-7 floating-point parameter.
+        /// </summary>
+        public sealed class Float32Parameter : Parameter
+        {
+            /// <summary>The stored value.</summary>
+            public float Value { get; set; }
+
+            internal Float32Parameter(float value) : base(7)
+            {
+                Value = value;
+            }
+        }
+
+        /// <summary>
+        /// A type-19 curve with a four-component value per key.
+        /// </summary>
+        public sealed class Vector4CurveParameter : Parameter
+        {
+            private readonly int originalCount;
+            private readonly bool canResize;
+
+            /// <summary>The time of each key.</summary>
+            public List<float> Times { get; }
+
+            /// <summary>The value of each key.</summary>
+            public List<Vector4> Values { get; }
+
+            internal bool HasValidKeyCount => Times.Count == Values.Count
+                && (Values.Count == originalCount || (canResize && Values.Count > 0));
+
+            internal Vector4CurveParameter(List<float> times, List<Vector4> values, bool canResize) : base(19)
+            {
+                Times = times;
+                Values = values;
+                originalCount = values.Count;
+                this.canResize = canResize;
             }
         }
     }

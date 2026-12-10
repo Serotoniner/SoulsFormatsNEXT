@@ -26,7 +26,7 @@ F2TR | .flver2tri | A FLVER companion format that links the vertices to the Face
 FFXDLSE | .ffx | The particle effect format used in DS2
 [FLVER](#flver) | .flv, .flver | FromSoftware's standard 3D model format
 FMG | .fmg | A collection of strings with corresponding IDs used for most game text
-[FXR2](#bloodborne-fxr2-research-notes) | .fxr | Read-only support for Bloodborne effect calls and parameters
+[FXR2](#fxr2) | .fxr | The particle effect format used by Bloodborne
 FXR3 | .fxr | The particle effect format used since DS3
 GPARAM | .fltparam, .gparam | A generic graphics configuration format
 GRASS | .grass | Specifies meshes for grass to be dynamically placed on
@@ -52,25 +52,24 @@ TPF | .tpf | A container for platform-specific texture data
 ## FLVER
 Because FLVER's format changed significantly between DeS and DS1, two classes are provided: FLVER0, which handles all FLVERs with versions lower than 0x10000, and FLVER2, which handles versions 0x10000 and above. The IFlver interface can used to simplify operating on both types. Common classes are found in the static class FLVER.
 
-## Bloodborne FXR2 research notes
+## FXR2
 
-Bloodborne effects in the tested archives have FXR header version `2`. These
-observations describe that version's binary layout and tested game behavior.
+Bloodborne uses FXR header version `2`. Use `FXR2.Read` to load an effect and
+`FXR2.Write` to serialize the edited effect, including recalculated pointer and
+node tables. The writer preserves record data whose meaning is still unknown.
 
-`FXR2.Read` reads calls in node table order. `FindCalls` selects a call kind
-and ID, and each call provides its parameters by zero-based index. This exposes
-ordered parameters and scalar values like those in `FXR3.Action`, and vector
-key values like those in `FXR1.FXField` sequences. The reader uses FXR2-specific
-node tags. Undecoded parameters expose their node type and offset. Parameter
-roles describe observed Bloodborne behavior.
+`FindCalls` selects a call kind and ID. Each call provides its parameters by
+zero-based index. Integer and float parameters expose editable values. Type-19
+parameters expose parallel time and vector lists, which can be resized for
+existing, unshared curves. `GetParameterRole` identifies the verified roles
+for the specified call and index.
 
 - Header offsets `0x08`, `0x10`, `0x14`, and `0x18` hold the root node
   pointer (uint64), relocation table offset, relocation count, and node count
   (uint32). The relocation entries are uint64 offsets of pointer slots. A
-  separate uint64 node-offset table follows the relocations. These relationships
-  held in a structural check of 1,261 effects.
-- In the inspected root nodes of type `133`, the internal effect ID is a uint32
-  at node offset `+0x08`. Call nodes of type `37` and `38` have a call ID
+  separate uint64 node-offset table follows the relocations.
+- Root nodes of type `133` and `134` have an internal uint32 effect ID at
+  node offset `+0x08`. Call nodes of type `37` and `38` have a call ID
   at `+0x08` and a parameter container pointer at `+0x10`. Parameter nodes
   of type `1` and `7` store an int32 and float32, respectively, at `+0x08`.
 - For the M25 torch effect `925073`, changing zero-based fields `5` and `6`
@@ -78,9 +77,9 @@ roles describe observed Bloodborne behavior.
   draw distance in-game. The field values are at file offsets `0x5E10` and
   `0x5E20` in that asset. The test changed both fields together, so individual
   roles and units remain undetermined.
-- In the tested point-light action `24`, fields `0` and `1` are type-`19`
-  curves. Their value pointer is at node offset `+0x10` and their key count at
-  `+0x18`. Each tested value consists of four consecutive float32s.
+- In point-light action `24`, fields `0` and `1` are type-`19` curves.
+  The time and value pointers are at node offsets `+0x08` and `+0x10`, and
+  the key count is at `+0x18`. Each value consists of four float32s.
   Halving the first three components in both curves dimmed M29d candles
   `929091` and `929096` in-game. Halving the fourth component alone did
   not produce the same result in the candle trial.
@@ -89,6 +88,9 @@ roles describe observed Bloodborne behavior.
   `m24_00_00_00_009796`, dummy reference `1701` and resident-effect row
   `24015` successfully resolved the dimmed clone in-game. The original
   `701 → 924095` binding was preserved.
+
+The node tags and curve structure are also described in the
+[community Bloodborne FXR2 research](https://github.com/xenobyteOG/bbfxrtoxml).
 
 <a name="msb"></a>
 ## MSB
