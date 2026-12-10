@@ -26,6 +26,7 @@ F2TR | .flver2tri | A FLVER companion format that links the vertices to the Face
 FFXDLSE | .ffx | The particle effect format used in DS2
 [FLVER](#flver) | .flv, .flver | FromSoftware's standard 3D model format
 FMG | .fmg | A collection of strings with corresponding IDs used for most game text
+[FXR2](#bloodborne-fxr2-research-notes) | .fxr | Read-only support for Bloodborne effect calls and parameters
 FXR3 | .fxr | The particle effect format used since DS3
 GPARAM | .fltparam, .gparam | A generic graphics configuration format
 GRASS | .grass | Specifies meshes for grass to be dynamically placed on
@@ -55,6 +56,13 @@ Because FLVER's format changed significantly between DeS and DS1, two classes ar
 
 Bloodborne effects in the tested archives have FXR header version `2`. These
 observations describe that version's binary layout and tested game behavior.
+
+`FXR2.Read` reads calls in node table order. `FindCalls` selects a call kind
+and ID, and each call provides its parameters by zero-based index. This exposes
+ordered parameters and scalar values like those in `FXR3.Action`, and vector
+key values like those in `FXR1.FXField` sequences. The reader uses FXR2-specific
+node tags. Undecoded parameters expose their node type and offset. Parameter
+roles describe observed Bloodborne behavior.
 
 - Header offsets `0x08`, `0x10`, `0x14`, and `0x18` hold the root node
   pointer (uint64), relocation table offset, relocation count, and node count
